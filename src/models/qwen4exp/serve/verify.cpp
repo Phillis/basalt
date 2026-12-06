@@ -191,6 +191,52 @@ int QfnEngine::init_verify() {
             }
         }
     }
+    // Two windows in flight, stage 1: a second verifier beside the first, only for a multi-slot engine on one card.
+    // A layer split already gives every stage its own verifier and the pipelined pair their two chains, so this
+    // stays a one-card shape.  Nothing runs on it in this stage - no window, no commit, no drafter: it holds the
+    // first verifier's private buffers a second time, so a later stage can run a second window without aliasing
+    // the first's.
+    if (o.batch > 1 && stages.empty()) {
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const size_t free0 = free_b;
+        ver2.set_route_tail_skip(o.route.tail_skip);
+        ver2.set_route_prior(o.route.prior);
+        ver2.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
+        if (peer.valid()) ver2.set_peer(&peer);   // the window drives the peer tier itself
+        for (const auto& xpe : xpeers)
+            if (xpe->valid()) ver2.add_peer(xpe.get());
+        ver2.set_cpu_warm(drive.d.pool, drive.d.src);
+        if (!ver2.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
+                       basalt::models::qwen4exp::window_rows(o), err)) {
+            basalt::log::error("basalt serve", "the second verifier: %s", err.c_str());
+            return 1;
+        }
+        if (!turns) {   // the batch slots' views, as `ver` holds them (a K/V without batch kernels has none)
+            std::vector<basalt::core::SessionState*> ptrs;
+            for (auto& u : bslot_ss[0]) ptrs.push_back(u.get());
+            if (!ver2.init_slots(ptrs, err)) {
+                basalt::log::error("basalt serve", "the second verifier's slots: %s", err.c_str());
+                return 1;
+            }
+        }
+        ver2.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
+        if (o.serve && !ver2.warm_graphs(err)) {
+            basalt::log::error("basalt serve", "the second verifier's windows: %s", err.c_str());
+            return 1;
+        }
+        // the pool adapter's own working state: the plan sink is `ver2`'s, the scalars as `drive`'s at the start.
+        // The buffer pointers stay null - they are wired when a window runs on it, and must never point at `ver`'s
+        // arena.  (QfnEngine::init_slots re-seeds `drive` at every start; `drive2` is seeded once here until a
+        // later stage runs windows on it.)
+        drive2.d.plan = ver2.plan_sink();
+        drive2.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
+        drive2.d.fixed_costs = o.reproducible;
+        drive2.d.bus_gbps = main_link_gbps;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        basalt::log::info("basalt serve", "two windows in flight: the second verifier built, %.0f MiB of VRAM beside the first",
+                          (double) (free0 - free_b) / 1048576.0);
+    }
     for (int st = 0; st < n_stages && n_stages > 1; ++st) {
         split_drive.plan[st] = stage_ver(st).plan_sink();
         if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();

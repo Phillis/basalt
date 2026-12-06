@@ -237,6 +237,14 @@ private:
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
     basalt::core::Verifier ver{};
+    // Two windows in flight, stage 1: a second verifier beside `ver`, built at the start for a multi-slot engine on
+    // one card (o.batch > 1).  It holds everything `ver` has of its own - the device arena, the mapped staging and
+    // doorbell words, the device-planned tail, the commit path and stream, the solo graphs - and nothing runs on it
+    // yet: no window, no commit, no drafter.  `drive2` is its pool adapter's working state (the ExpertDispatch whose
+    // per-layer arrays a window reuses): its plan sink points at `ver2`, its buffer pointers stay null until a
+    // window of its own is wired up, so no window can alias `ver`'s arena through it.
+    basalt::core::Verifier ver2{};
+    Drive drive2{};
     basalt::core::VerifyHits vh{};
     // --diag-fixed-experts: the windows' residency tables, no expert in VRAM (the host's, and one per card), so the CPU
     // pool computes every row of a window whatever the cards hold

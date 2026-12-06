@@ -117,7 +117,12 @@ Verifier::~Verifier() {
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
-    g_diag_verifier.store(this);
+    {   // the watchdog's one verifier: only the first live one takes the pointer (a second instance built beside
+        // this one must not overwrite it - the dump already reads every live verifier through g_live when there
+        // are several, and the destructor hands the pointer back only while it still holds it)
+        const Verifier* none = nullptr;
+        g_diag_verifier.compare_exchange_strong(none, this);
+    }
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
         Verifier* none = nullptr;
