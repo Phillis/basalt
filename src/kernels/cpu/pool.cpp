@@ -573,21 +573,39 @@ void ExpertPool::native_quantize(int e) {
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
 }
 
+namespace {
+// How many times the calling thread holds the batch gate: the warm-up of a window runs inside its own split batch.
+thread_local uint32_t t_gate_holds = 0;
+}  // namespace
+
+void ExpertPool::gate_acquire() {
+    if (t_gate_holds++ > 0) return;
+    batch_gate_.acquire();
+}
+
+void ExpertPool::gate_release() {
+    if (t_gate_holds == 0 || --t_gate_holds > 0) return;
+    batch_gate_.release();
+}
+
 int ExpertPool::set_active_workers(int k) {
     k = (std::min)((std::max)(k, 1), n_);
     // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
     // park at its end - the gate is the wait for that, so the count changes with everyone parked.
-    batch_gate_.acquire();
+    gate_acquire();
     idle_stop_locked();
     wait_parked("before changing the active workers");
     active_.store(k, std::memory_order_release);
-    batch_gate_.release();
+    gate_release();
     return k;
 }
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     if (n_ == 1 || fn == nullptr) return;
+    // under the gate (re-entrant for this thread): two windows in flight drive the one pool's warm-ups beside their batches
+    gate_acquire();
     idle_stop_locked();
+    gate_release();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
@@ -618,7 +636,9 @@ void ExpertPool::idle_stop_locked() {
 }
 
 void ExpertPool::idle_stop() {
+    gate_acquire();
     idle_stop_locked();
+    gate_release();
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
@@ -661,7 +681,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
     // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
     // waiting driver never clears an active batch's count before acquiring.
-    batch_gate_.acquire();
+    gate_acquire();
     pend_tasks_ = 0;
     batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
@@ -669,7 +689,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
         batch_held_.store(false, std::memory_order_release);
-        batch_gate_.release();
+        gate_release();
         return false;
     }
     pend_t0_ = std::chrono::steady_clock::now();
@@ -722,14 +742,14 @@ void ExpertPool::finish_split_multi_native() {
         mode_ = 0;
         pend_tasks_ = 0;
     }
-    if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
+    if (batch_held_.exchange(false, std::memory_order_acq_rel)) gate_release();
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
-    batch_gate_.acquire();   // one batch at a time, whoever drives the pool
+    gate_acquire();   // one batch at a time, whoever drives the pool
     run_split_multi_native_locked(f, jobs, n);
-    batch_gate_.release();
+    gate_release();
 }
 
 void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {

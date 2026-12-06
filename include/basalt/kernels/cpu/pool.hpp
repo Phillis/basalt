@@ -216,6 +216,11 @@ private:
     /// a mutex, because a start/finish pair's release may land on another thread (a decode window's finish_cpu runs
     /// on the joiner).  A pool shared by two tiers (ExpertTierSpec::shared_pool) has its drivers take turns.
     std::binary_semaphore batch_gate_{1};
+    /// The gate for the thread that holds it: a window's warm-up (idle_start / idle_stop) runs between the start and
+    /// the finish of its own split batch, and with two windows in flight the other window's batches and warm-ups take
+    /// the same gate.  A binary semaphore does not nest, so these count the holds of the calling thread.
+    void gate_acquire();
+    void gate_release();
     std::atomic<bool> batch_held_{false};   // a start/finish pair holds the gate
     void run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n);   // the caller holds the gate
     int n_ = 0;
