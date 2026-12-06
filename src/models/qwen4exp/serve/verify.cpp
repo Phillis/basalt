@@ -38,10 +38,12 @@ basalt::core::Verifier & QfnEngine::stage_verb(int st) { return st == 0 ? ver_b 
 
 int QfnEngine::init_verify() {
 
-    d_hist = nullptr;
-    hist_stage = std::vector<int32_t>(kHistSlots, -1);
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-    if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+    // The penalty-history staging, one set per solo window: instance 0's device buffer now, instance 1's when a window
+    // is wired onto ver2 (nothing runs on it yet, so none is allocated and none is freed at exit).
+    solo_win[0].hist_stage = std::vector<int32_t>(kHistSlots, -1);
+    solo_win[1].hist_stage = std::vector<int32_t>(kHistSlots, -1);
+    if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&solo_win[0].d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
         basalt::log::error("basalt serve", "the penalty-history allocation failed");
         return 1;
     }
@@ -233,6 +235,10 @@ int QfnEngine::init_verify() {
         drive2.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         drive2.d.fixed_costs = o.reproducible;
         drive2.d.bus_gbps = main_link_gbps;
+        // the second window's pool adapter: the multi-drive call over drive2, whose buffer pointers stay null until a
+        // window of its own is wired up (ver2 is built without a layer split, so the wrapper is the plain one)
+        solo_win[1].pool_fn = &drive_pool_multi;
+        solo_win[1].pool_user = (void*) &drive2;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         basalt::log::info("basalt serve", "two windows in flight: the second verifier built, %.0f MiB of VRAM beside the first",
                           (double) (free0 - free_b) / 1048576.0);
@@ -242,8 +248,8 @@ int QfnEngine::init_verify() {
         if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
-    win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
-    win_pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
+    solo_win[0].pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
+    solo_win[0].pool_user = n_stages > 1 ? (void*) &split_drive : (void*) &drive;
     return 0;
 }
 

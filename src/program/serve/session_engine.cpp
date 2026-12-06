@@ -259,7 +259,7 @@ public:
             }
             if (disk.put(std::move(image), kDiskQueueCap)) ++written;
         };
-        const int active = active_;
+        const int active = active_slot();
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
         if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
             set_active(0);
@@ -303,7 +303,7 @@ public:
     bool park_idle_slot(int b) {
         ckd_finish();
         const int idx = b >= 0 ? b : 0;
-        const int prev_active = active_;
+        const int prev_active = active_slot();
         struct RestoreActive {
             SessionRuntime* rt;
             int prev;
@@ -701,7 +701,7 @@ public:
         std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
         const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
         const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
-        const int active = active_;
+        const int active = active_slot();
         set_active(b >= 0 ? b : 0);
         const int64_t tokens = (int64_t) ids.size();
         const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
@@ -833,9 +833,12 @@ public:
         return false;
     }
 
-    basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
-    int active_slot() const { return active_; }
-    void set_active(int slot) { active_ = slot; }
+    basalt::model::ModelSession& session() { return *sessions_[(size_t) active_slot()]; }
+    /// The active slot is per thread: a second decode thread makes its own slot active without changing what the
+    /// serving thread sees.  One decode thread today, so this holds the one slot it always was.
+    static int& tls_active() { thread_local int slot = 0; return slot; }
+    int active_slot() const { return tls_active(); }
+    void set_active(int slot) { tls_active() = slot; }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) { slot_sampling[(size_t) slot] = sp; }
     const basalt::model::ModelDesc& desc() const { return model_.desc(); }
     /// The solo windows' policy (basalt/spec/draft_policy.hpp; the batch windows' is bpolicy): learns this machine's round
@@ -868,7 +871,6 @@ private:
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
-    int active_ = 0;
 };
 
 class SessionRequest final : public Request {

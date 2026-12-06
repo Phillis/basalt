@@ -75,13 +75,16 @@ std::string Verifier::profile_report() {
     return out;
 }
 
+// Per thread: a second window thread must not interleave its marks with the serving thread's, and the readers
+// (profile_report, DecodeEvents::report) run on the thread whose windows they describe.  One decode thread today, so
+// this is the one instance it always was.
 DecodeGaps& decode_gaps() {
-    static DecodeGaps g;
+    static thread_local DecodeGaps g;
     return g;
 }
 
 DecodeEvents& decode_events() {
-    static DecodeEvents e;
+    static thread_local DecodeEvents e;
     return e;
 }
 

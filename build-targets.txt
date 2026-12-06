@@ -1,0 +1,12 @@
+; Unit V2a: objects to compile.  The first six are the translation units changed (qfn_engine.hpp is a header; the
+; last three are unchanged consumers that compile it and read the instance-0 shims: qfn_slots.cpp's zero_slot reads
+; solo_b_/solo_bound_, qfn_commands.cpp frees d_hist, qfn_serve.cpp calls warm_solo_graphs()).
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_solo.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/verify.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/batch.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_session.cpp.obj
+CMakeFiles/serve_shared.dir/src/program/serve/session_engine.cpp.obj
+CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/verify/profile.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_slots.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_commands.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_serve.cpp.obj

@@ -149,6 +149,30 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
 class QfnSession;
 class QfnEngine;
 
+/// The engine state of one solo window, one instance per verifier: `solo_win[0]` runs over `ver`, `solo_win[1]` over
+/// `ver2` (nothing runs on `ver2` yet, so instance 1 stays as constructed).  A window's bound session, its rows and
+/// drafts, and the penalty history and pool adapter it hands its verifier are written between the window's stages and
+/// read by its own commit and drafts, so two windows in flight must not share them (two windows in flight, stage 2).
+struct SoloWin {
+    basalt::core::SessionState* bound = nullptr;   ///< the slot view solo_enter bound, null: none
+    int b = -1;                                    ///< the slot the bound view carries
+    int T = 0;                                     ///< the last window's rows
+    int64_t pos = 0;                               ///< its first position
+    bool own = false;                              ///< its rows followed the window's own drafts
+    int kept = 1;                                  ///< the rows the window keeps (solo_kept)
+    int n = 0, chain = 0;                          ///< the drafts held: their count, the chain's length
+    int32_t out[basalt::kernels::kVerifySegMaxT] = {};       ///< the window's picks
+    int32_t draft[basalt::core::kMtpChainMax + 16] = {};     ///< the drafts
+    float conf[basalt::core::kMtpChainMax + 16] = {};        ///< their confidences
+    int bias_bound = -1;                           ///< the slot whose bias the verifier holds, -1: none set
+    /// the penalty histories: one row per window row staged here, then copied to the device buffer
+    std::vector<int32_t> hist_stage{};
+    int32_t* d_hist{};                             ///< their device copy; set_history hands it to the verifier
+    /// the window's pool adapter: the per-layer call the verifier makes, and its user pointer
+    basalt::core::PoolMultiFn pool_fn{};
+    void* pool_user{};
+};
+
 // Flash-Next's engine: the verifier, the expert tiers, the elastic KV, the prompt path and the drafter over the objects
 // startup loaded.  The shared server (program/serve/session_engine.cpp) schedules; QfnSession (qfn_session.cpp) is the
 // model's side of its hooks, one per slot, over this.
@@ -233,9 +257,7 @@ private:
     // handed to the sampler).
     static constexpr int kPenaltyWindowCap = basalt::program::serve::Runtime::kPenaltyWindowCap;
     static constexpr size_t kHistSlots = (size_t) kPenaltyWindowCap* (size_t) basalt::kernels::kVerifyMaxT;
-    int32_t* d_hist{};
-    std::vector<int32_t> hist_stage{};
-    int hist_dev{};
+    int hist_dev{};   // the device of the penalty-history buffers (one set per SoloWin, all this card's)
     basalt::core::Verifier ver{};
     // Two windows in flight, stage 1: a second verifier beside `ver`, built at the start for a multi-slot engine on
     // one card (o.batch > 1).  It holds everything `ver` has of its own - the device arena, the mapped staging and
@@ -261,8 +283,6 @@ private:
     float* hb_host{};
     int n_stages{};
     bool pipe_on{};
-    basalt::core::PoolMultiFn win_pool_fn{};
-    void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
@@ -499,31 +519,33 @@ private:
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
-    basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
-    /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
+    /// Two windows in flight, stage 2: the solo window's engine state, one instance per verifier (0 over `ver`, 1 over
+    /// `ver2`), and the solo-path functions take the pair they belong to.  Nothing runs on `ver2` yet, so instance 1
+    /// stays as constructed (its device history buffer is allocated when a window is wired onto it).  The three
+    /// references after `solo_win` are instance 0's cells under the names the callers outside the solo path read
+    /// (zero_slot, the exit free): the same storage, no second copy.
+    SoloWin solo_win[2]{};
+    basalt::core::SessionState*& solo_bound_ = solo_win[0].bound;
+    int& solo_b_ = solo_win[0].b;
+    int32_t*& d_hist = solo_win[0].d_hist;
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
-    bool solo_enter(int b, int64_t pos);
-    void solo_leave(std::string& e);
-    basalt::core::SessionState* solo_bound_ = nullptr;
-    int solo_b_ = -1;
+    /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
+    bool solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_t pos);
+    /// Unbinds the pair's window: its bound view's PLE window back to its slot, the verifier back to the main session.
+    void solo_leave(SoloWin& sw, basalt::core::Verifier& v, std::string& e);
+    /// Instance 0 over `ver`: what the callers outside the solo path mean (a slot's cells, its running state, its prompt read).
+    void solo_leave(std::string& e) { solo_leave(solo_win[0], ver, e); }
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
-    basalt::model::Result solo_kept(int keep);
-    basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
-    basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
-    basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    basalt::model::Result solo_bias(const float* bias);
+    basalt::model::Result solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, const basalt::model::DecodeRequest& r);
+    basalt::model::Result solo_kept(SoloWin& sw, basalt::core::Verifier& v, int keep);
+    basalt::model::Result solo_draft(SoloWin& sw, basalt::core::Verifier& v, int32_t anchor, int64_t pos, int n);
+    basalt::model::Result solo_draft_block(SoloWin& sw, basalt::core::Verifier& v, int32_t anchor, int64_t pos);
+    basalt::model::Result solo_draft_end(const SoloWin& sw, int32_t* ids, float* conf, int max_n, int& n);
+    basalt::model::Result solo_bias(basalt::core::Verifier& v, const float* bias);
     basalt::model::Result slot_bias(int b, const float* bias);
     std::vector<std::vector<float>> slot_bias_;   ///< (turns) each slot's logit bias, empty: none
-    int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
-    int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
-    int solo_rows_ = 0, solo_T_ = 0;
-    int64_t solo_pos_ = 0;
-    int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
-    float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
-    int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
-    bool solo_own_ = false;
     basalt::core::DraftCumAdapt solo_cum_{};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;

@@ -104,7 +104,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 // commit lands first; each row's pick goes to win_out.
 bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
-    solo_leave(e);
+    solo_leave(solo_win[0], ver, e);
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
     int64_t pos[MR] = {};
@@ -133,29 +133,30 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
     }
     // the penalty histories, one row of pen_h per window row: a segment's rows as its window gave them, -1 in front (the
-    // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer
+    // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer.  The batch
+    // window and the solo window of instance 0 share the staging: they never run at once.
     if (pen_h > 0) {
         for (int i = 0; i < n; ++i) {
             const basalt::model::DecodeRequest& r = reqs[i];
             const int hl = r.history != nullptr ? r.history_len : 0;
             for (int j = 0; j < r.n_tokens; ++j) {
-                int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
+                int32_t* row = solo_win[0].hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
                 std::fill(row, row + (pen_h - hl), -1);
                 if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
             }
         }
         const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (basalt::core::device_copy(solo_win[0].d_hist, solo_win[0].hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             e = "batch: the penalty histories could not be staged";
             return false;
         }
     }
-    ver.set_batch_history(pen_h > 0 ? d_hist : nullptr, pen_h);
+    ver.set_batch_history(pen_h > 0 ? solo_win[0].d_hist : nullptr, pen_h);
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
     const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
+    if (!ver.run_slot_segs(slots, lens, n, tok, pos, solo_win[0].pool_fn, solo_win[0].pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
