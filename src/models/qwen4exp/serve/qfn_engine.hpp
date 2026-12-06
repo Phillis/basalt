@@ -150,9 +150,10 @@ class QfnSession;
 class QfnEngine;
 
 /// The engine state of one solo window, one instance per verifier: `solo_win[0]` runs over `ver`, `solo_win[1]` over
-/// `ver2` (nothing runs on `ver2` yet, so instance 1 stays as constructed).  A window's bound session, its rows and
-/// drafts, and the penalty history and pool adapter it hands its verifier are written between the window's stages and
-/// read by its own commit and drafts, so two windows in flight must not share them (two windows in flight, stage 2).
+/// `ver2` (instance 1 runs only the lane rounds: --exp lane2=1 with two slots, slot 1's window).  A window's bound
+/// session, its rows and drafts, and the penalty history and pool adapter it hands its verifier are written between
+/// the window's stages and read by its own commit and drafts, so two windows in flight must not share them (two
+/// windows in flight, stage 2).
 struct SoloWin {
     basalt::core::SessionState* bound = nullptr;   ///< the slot view solo_enter bound, null: none
     int b = -1;                                    ///< the slot the bound view carries
@@ -261,11 +262,11 @@ private:
     basalt::core::Verifier ver{};
     // Two windows in flight, stage 1: a second verifier beside `ver`, built at the start for a multi-slot engine on
     // one card (o.batch > 1).  It holds everything `ver` has of its own - the device arena, the mapped staging and
-    // doorbell words, the device-planned tail, the commit path and stream, the solo graphs - and nothing runs on it
-    // yet: no window, no commit, no drafter.  `drive2` is its pool adapter's working state (the ExpertDispatch whose
-    // per-layer arrays a window reuses): its plan sink points at `ver2`, its buffer pointers stay null until a
-    // window of its own is wired up, so no window can alias `ver`'s arena through it.
+    // doorbell words, the device-planned tail, the commit path and stream, the solo graphs.  Stage 2 runs the lane
+    // rounds' slot-1 window on it (--exp lane2=1): a solo window with its own commit and pool adapter, no drafter
+    // (the drafter has one lane, `ver`'s).
     basalt::core::Verifier ver2{};
+    bool ver2_up = false;          ///< the second verifier was built (a one-card multi-slot engine)
     Drive drive2{};
     basalt::core::VerifyHits vh{};
     // --diag-fixed-experts: the windows' residency tables, no expert in VRAM (the host's, and one per card), so the CPU
@@ -518,19 +519,33 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    /// Two windows in flight (--exp lane2=1): the engine can run each active slot's window as its own solo window,
+    /// slot 1's on `ver2` - the second verifier built, exactly two slots, batch windows (a K/V without batch kernels
+    /// takes its turns already)
+    bool lane2_ok() const {
+        static const bool on = basalt::core::exp_flag("lane2", 0) == 1;
+        return on && ver2_up && !turns && !bslot_ss.empty() && bslot_ss[0].size() == 2;
+    }
+    /// The round in flight runs two windows: lane2_ok, exactly two slots running, none mid-read (a read's own windows
+    /// and the prompt path stay on the first verifier)
+    bool lane_round() const { return lane2_ok() && slots_running_ == 2 && !read_others_ && reading_.empty(); }
+    /// The verifier pair this slot's window of the round in flight takes: 1 on `ver2` (slot 1), else 0
+    int lane_of(int b) const { return lane_round() && b == 1 ? 1 : 0; }
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     /// Two windows in flight, stage 2: the solo window's engine state, one instance per verifier (0 over `ver`, 1 over
-    /// `ver2`), and the solo-path functions take the pair they belong to.  Nothing runs on `ver2` yet, so instance 1
-    /// stays as constructed (its device history buffer is allocated when a window is wired onto it).  The three
-    /// references after `solo_win` are instance 0's cells under the names the callers outside the solo path read
-    /// (zero_slot, the exit free): the same storage, no second copy.
+    /// `ver2`), and the solo-path functions take the pair they belong to.  Instance 1 runs only the lane rounds
+    /// (--exp lane2=1, two slots); its device history buffer is instance 0's (the two windows run one after the other
+    /// on the serving thread, so one buffer serves both stagings).  The three references after `solo_win` are instance
+    /// 0's cells under the names the callers outside the solo path read (zero_slot, the exit free): the same storage,
+    /// no second copy.
     SoloWin solo_win[2]{};
     basalt::core::SessionState*& solo_bound_ = solo_win[0].bound;
     int& solo_b_ = solo_win[0].b;
     int32_t*& d_hist = solo_win[0].d_hist;
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
-    /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
-    bool solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_t pos);
+    /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window.
+    /// `lanes`: the round runs one window per verifier (two windows in flight), so another slot running cannot refuse it.
+    bool solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_t pos, bool lanes = false);
     /// Unbinds the pair's window: its bound view's PLE window back to its slot, the verifier back to the main session.
     void solo_leave(SoloWin& sw, basalt::core::Verifier& v, std::string& e);
     /// Instance 0 over `ver`: what the callers outside the solo path mean (a slot's cells, its running state, its prompt read).
@@ -538,7 +553,9 @@ private:
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     basalt::model::Result solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, const basalt::model::DecodeRequest& r);
-    basalt::model::Result solo_kept(SoloWin& sw, basalt::core::Verifier& v, int keep);
+    /// `drafts_lane`: the window's kept rows join the block drafter's context (one drafter lane: `ver`'s; a window on
+    /// the second verifier writes no taps for it)
+    basalt::model::Result solo_kept(SoloWin& sw, basalt::core::Verifier& v, int keep, bool drafts_lane = true);
     basalt::model::Result solo_draft(SoloWin& sw, basalt::core::Verifier& v, int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(SoloWin& sw, basalt::core::Verifier& v, int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(const SoloWin& sw, int32_t* ids, float* conf, int max_n, int& n);

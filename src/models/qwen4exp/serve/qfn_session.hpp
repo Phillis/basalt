@@ -113,6 +113,9 @@ private:
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
+    /// the verifier pair this slot's window of the round in flight took: 1 on the second verifier (two windows in
+    /// flight, slot 1), else 0 on `ver`
+    int lane() const { return e_.lane_of(b_); }
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 

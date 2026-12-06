@@ -997,6 +997,57 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
+    // --exp lane2=1 with exactly two active slots: the round runs each slot's window as its own solo window (the
+    // model's second verifier takes slot 1's), slot 1 first, then slot 0, one after the other on this thread; no
+    // shared window.  A model without a second window keeps its own per-slot path (each window runs as it would
+    // alone; a slot's tokens are its draws either way).  The second verifier's window drafts nothing (the drafter
+    // has one lane, the first verifier's), so it verifies the anchor row alone.
+    if (n_act == 2 && basalt::core::exp_flag("lane2", 0) == 1) {
+        int rows_run = 0;
+        for (int k = 1; k >= 0; --k) {
+            const int b = act[k];
+            SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
+            w.round0 = Clock::now();
+            slot_window_begin(b, w, k == 1 ? 1 : 1 << 20);
+            stats_lookups_begin();
+            basalt::core::WindowParts wp0{}, wp1{};
+            w.have_parts = slot_session(b).window_parts(wp0);
+            double win_ms = 0;
+            w.tw0 = Clock::now();
+            {
+                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                {
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+                }
+                w.tw1 = Clock::now();
+                if (w.have_parts) slot_session(b).window_parts(wp1);   // while the window is still owned: the parts are this thread's own
+            }
+            if (!w.reading) decode_busy_s += win_ms / 1000;
+            gap_work_ms += win_ms;   // once per decode_window call
+            w.win_ms = win_ms;
+            if (w.have_parts) {
+                w.parts = parts_diff(wp1, wp0);
+                gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));   // the offload inside gap_work_ms
+            }
+            rows_run += w.T;
+            if (k == 1) {
+                // the second verifier's window: its picks accepted and kept, then out; nothing drafts for it
+                if (!slot_window_accept(b, w)) return false;
+                w.want = 0;
+                basalt::model::ModelSession* s = &slot_session(b);
+                const Clock::time_point kept0 = Clock::now();
+                if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) return failed(r.message);
+                gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
+                if (!slot_window_end(b, w)) return false;
+            } else if (!slot_window_finish(b, w)) {
+                return false;
+            }
+            stats_lookups_end();
+        }
+        last_round_rows = rows_run;
+        return true;
+    }
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;

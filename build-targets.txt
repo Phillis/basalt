@@ -1,12 +1,13 @@
-; Unit V2a: objects to compile.  The first six are the translation units changed (qfn_engine.hpp is a header; the
-; last three are unchanged consumers that compile it and read the instance-0 shims: qfn_slots.cpp's zero_slot reads
-; solo_b_/solo_bound_, qfn_commands.cpp frees d_hist, qfn_serve.cpp calls warm_solo_graphs()).
+; Unit V2b-1: objects to compile.  The changed translation units: qfn_solo.cpp (the lane gate passed through
+; solo_enter, the drive routed by the pair, warm_solo_graphs warms slot 1's set on ver2, solo_kept's drafter-lane
+; switch), qfn_session.cpp (the session hooks route by the round's lane), verify.cpp (drive2's buffer pointers
+; wired, ver2_up), batch_round.cpp (the lane round), and the qfn_engine.hpp/qfn_session.hpp headers; the rest are
+; unchanged consumers that compile the headers (batch.cpp, qfn_slots.cpp, qfn_commands.cpp, qfn_serve.cpp).
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_solo.cpp.obj
-CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/verify.cpp.obj
-CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/batch.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_session.cpp.obj
-CMakeFiles/serve_shared.dir/src/program/serve/session_engine.cpp.obj
-CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/verify/profile.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/verify.cpp.obj
+CMakeFiles/serve_shared.dir/src/program/serve/batch_round.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/batch.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_slots.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_commands.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_serve.cpp.obj

@@ -39,8 +39,9 @@ basalt::core::Verifier & QfnEngine::stage_verb(int st) { return st == 0 ? ver_b 
 int QfnEngine::init_verify() {
 
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-    // The penalty-history staging, one set per solo window: instance 0's device buffer now, instance 1's when a window
-    // is wired onto ver2 (nothing runs on it yet, so none is allocated and none is freed at exit).
+    // The penalty-history staging, one set of host staging per solo window; the device buffer is one, staged by
+    // whichever window runs (the two run one after the other on the serving thread), and freed at exit under
+    // instance 0's alias.
     solo_win[0].hist_stage = std::vector<int32_t>(kHistSlots, -1);
     solo_win[1].hist_stage = std::vector<int32_t>(kHistSlots, -1);
     if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&solo_win[0].d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
@@ -228,17 +229,44 @@ int QfnEngine::init_verify() {
             return 1;
         }
         // the pool adapter's own working state: the plan sink is `ver2`'s, the scalars as `drive`'s at the start.
-        // The buffer pointers stay null - they are wired when a window runs on it, and must never point at `ver`'s
-        // arena.  (QfnEngine::init_slots re-seeds `drive` at every start; `drive2` is seeded once here until a
-        // later stage runs windows on it.)
+        // (QfnEngine::init_slots re-seeds `drive`'s scalars at every start; `drive2`'s stay as seeded here.)
         drive2.d.plan = ver2.plan_sink();
         drive2.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
         drive2.d.fixed_costs = o.reproducible;
         drive2.d.bus_gbps = main_link_gbps;
-        // the second window's pool adapter: the multi-drive call over drive2, whose buffer pointers stay null until a
-        // window of its own is wired up (ver2 is built without a layer split, so the wrapper is the plain one)
+        // the adapter's buffer pointers: the same shared tier state the first adapter reads - the residency table,
+        // the expert cache's arena, its per-slot offsets and blob size, the expert source, the pool - and the token
+        // graph's hit-path staging, which verify windows never touch.  Without them the second window's dispatch
+        // would read null pointers (the residency table and the cache arena are read every layer).
+        drive2.d.pool = drive.d.pool;
+        drive2.d.src = drive.d.src;
+        drive2.d.n_expert = drive.d.n_expert;
+        drive2.d.peer = drive.d.peer;
+        drive2.d.host_res = drive.d.host_res;
+        drive2.d.cache = drive.d.cache;
+        drive2.d.cache_stream = drive.d.cache_stream;
+        drive2.d.cache_base = drive.d.cache_base;
+        drive2.d.cache_blob = drive.d.cache_blob;
+        drive2.d.cache_slot_off = drive.d.cache_slot_off;
+        drive2.d.hit_scratch = drive.d.hit_scratch;
+        drive2.d.parts_out = drive.d.parts_out;
+        drive2.d.hit_out = drive.d.hit_out;
+        drive2.d.parts_elems = drive.d.parts_elems;
+        drive2.d.mixed = drive.d.mixed;
+        drive2.d.x_q8_0_hit = drive.d.x_q8_0_hit;
+        drive2.d.x_q8_0_hit_scale = drive.d.x_q8_0_hit_scale;
+        drive2.d.d_slot = drive.d.d_slot;
+        drive2.d.d_dst = drive.d.d_dst;
+        drive2.d.hit_done = drive.d.hit_done;
+        // (drive2.d.usage stays empty: the adaptive tier reads the first adapter's counts, and a lane round's slot-1
+        // window would double a count the tier sizes its copies by)
+        // the penalty histories' device buffer is shared with instance 0 (staged one window at a time)
+        solo_win[1].d_hist = solo_win[0].d_hist;
+        // the second window's pool adapter: the multi-drive call over drive2 (ver2 is built without a layer split, so
+        // the wrapper is the plain one)
         solo_win[1].pool_fn = &drive_pool_multi;
         solo_win[1].pool_user = (void*) &drive2;
+        ver2_up = true;
         basalt::core::gpu_mem_info(&free_b, &total_b);
         basalt::log::info("basalt serve", "two windows in flight: the second verifier built, %.0f MiB of VRAM beside the first",
                           (double) (free0 - free_b) / 1048576.0);

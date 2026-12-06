@@ -13,11 +13,21 @@ namespace basalt::models::qwen4exp::serve {
 using basalt::model::Result;
 using basalt::model::Status;
 
-bool QfnEngine::solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_t pos) {
+bool QfnEngine::solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_t pos, bool lanes) {
     (void) pos;
-    if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns)) return false;
+    // `lanes`: the round runs one window per verifier (two windows in flight), so another slot running cannot refuse it
+    if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns && !lanes)) return false;
     std::string e;
-    if (sw.bound != nullptr && sw.b == b) return true;
+    // the bound pair re-asserts its slot's drafter store and PLE window (as a bind would): a prompt read between its
+    // windows leaves the drafter on the read's store, and the next window's drafts belong to the bound slot.  Lane
+    // rounds need it (slot 1's windows re-admit while slot 0 keeps drafting); otherwise the paths keep their shape.
+    if (sw.bound != nullptr && sw.b == b) {
+        if (lane2_ok()) {
+            if (mtp_on) mtp.set_ple_session(sw.bound);
+            if (mtp_on && batch_spec && !mtp.use_store(b, e)) return false;
+        }
+        return true;
+    }
     if (!commit_settle(e) || !v.wait_commit(e)) return false;
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
     // window differs from the same window in a batch)
@@ -51,11 +61,13 @@ bool QfnEngine::solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_
 }
 
 // The first slot's solo windows' graphs captured at the start, the first conversation's room for them made
-// then, so no prompt's first window waits on them: the same graphs the first window would capture.
+// then, so no prompt's first window waits on them: the same graphs the first window would capture.  Two windows in
+// flight: the second verifier's set for slot 1 captured beside it, for the same reason.
 void QfnEngine::warm_solo_graphs() {
     if (!solo_enter(solo_win[0], ver, 0, 0)) return;
     std::string e;
     solo_leave(solo_win[0], ver, e);
+    if (lane2_ok() && solo_enter(solo_win[1], ver2, 1, 0, true)) solo_leave(solo_win[1], ver2, e);
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
@@ -123,11 +135,14 @@ Result QfnEngine::solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, con
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
-    drive.d.layers = 0;
-    drive.d.experts = 0;
-    drive.d.failed = false;
-    if (!v.run(r.n_tokens, r.tokens, r.pos, sw.pool_fn, sw.pool_user, sw.out, e) || drive.d.failed) {
-        if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+    // the window's pool adapter's counters and failure flag: drive2's for the second verifier (its plan sink and
+    // buffers were wired at the start), drive's otherwise
+    engine_local::Drive& dr = &v == &ver2 ? drive2 : drive;
+    dr.d.layers = 0;
+    dr.d.experts = 0;
+    dr.d.failed = false;
+    if (!v.run(r.n_tokens, r.tokens, r.pos, sw.pool_fn, sw.pool_user, sw.out, e) || dr.d.failed) {
+        if (dr.d.failed && dr.d.fail) e = dr.d.fail;
         return {Status::Error, e};
     }
     sw.T = r.n_tokens;
@@ -141,7 +156,7 @@ Result QfnEngine::solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, con
 
 // the rows the request keeps: the draft length rule learns from them, then they commit: the commit graph goes out once the
 // drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
-Result QfnEngine::solo_kept(SoloWin& sw, basalt::core::Verifier& v, int keep) {
+Result QfnEngine::solo_kept(SoloWin& sw, basalt::core::Verifier& v, int keep, bool drafts_lane) {
     std::string e;
     sw.kept = keep;
     if (sw.T > 1 && sw.own) solo_cum_.observe(sw.conf, sw.T - 1, keep - 1);
@@ -150,8 +165,9 @@ Result QfnEngine::solo_kept(SoloWin& sw, basalt::core::Verifier& v, int keep) {
         float lp[basalt::kernels::kLogprobStride];
         if (v.row_logprobs(0, 1, sw.out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
-    // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !dflash2.commit(0, sw.b >= 0 ? sw.b : 0, 0, keep, sw.pos, v.stream(), e)) return {Status::Error, e};
+    // the block drafter's context takes every window's kept rows, drafted after or not (one drafter lane: `ver`'s;
+    // a window on the second verifier writes no taps for it, so it feeds the drafter nothing)
+    if (drafts_lane && df_on && !dflash2.commit(0, sw.b >= 0 ? sw.b : 0, 0, keep, sw.pos, v.stream(), e)) return {Status::Error, e};
     if (!v.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
