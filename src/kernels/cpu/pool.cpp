@@ -587,10 +587,6 @@ int ExpertPool::set_active_workers(int k) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     if (n_ == 1 || fn == nullptr) return;
-    // The warm batch is a batch like any other: its install and its stop take the gate, so two windows driving the
-    // one pool's idle work beside each other cannot interleave an install with the other window's run batch (a
-    // begin_batch under a live batch would reset `done_` under its wait and stall the pool).
-    batch_gate_.acquire();
     idle_stop_locked();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
@@ -622,11 +618,7 @@ void ExpertPool::idle_stop_locked() {
 }
 
 void ExpertPool::idle_stop() {
-    // The idle batch is a batch like any other: its stop takes the gate, so a window's stop cannot cut into another
-    // window's run batch or idle install.
-    batch_gate_.acquire();
     idle_stop_locked();
-    batch_gate_.release();
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
