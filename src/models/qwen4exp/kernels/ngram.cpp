@@ -173,6 +173,9 @@ struct PleTable::Impl {
     // prefetch_tickets, prefetch_keys). It is held only to read or change those fields, never across a reader
     // wait or an SSD read. The ring and the slot belong to the decode path; the prompt path uses `gather_rows`.
     std::mutex ring_mu;
+    /// Two windows in flight gather the one table beside each other (the windows' host loops run on two threads),
+    /// and every gather_batch touches the ring and the single-token slot: one gather at a time.
+    std::mutex gather_mu;
     basalt::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
@@ -622,33 +625,35 @@ uint64_t PleTable::cache_rows() const {
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    // One gather at a time over the table: the two windows' host loops gather beside each other, and the ring and
+    // the single-token slot below are the decode path's shared state.
+    std::lock_guard<std::mutex> gather_lk(impl_->gather_mu);
     if (impl_->mode != PleIo::Direct) {
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
         return gather_rows(rows, n_tokens, out, err);
     }
     // Fast path: the requested tokens are exactly the in-flight prefetches, so collect those instead of issuing
-    // a second request. The tickets are claimed under the lock and collected outside it.
-    basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
-    size_t n_claimed = 0;
+    // a second request.  The claim, the collects and the decode hold `ring_mu` together now: a refill registering
+    // the ring's bytes (prefetch_batch, prefetch_rows) while they are decoded would race the decode - the lock is
+    // held across the reads' wait, so a concurrent gatherer or prefetch queues behind it instead.
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
         if (impl_->n_prefetch >= n_tokens &&
             std::memcmp(impl_->prefetch_keys, rows, n_tokens * PLE_N_HEADS * sizeof(uint32_t)) == 0) {
-            n_claimed = impl_->n_tickets;
+            const size_t n_claimed = impl_->n_tickets;
+            basalt::ngram::PleReader::Ticket claimed[Impl::kMaxPrefetch];
             std::memcpy(claimed, impl_->prefetch_tickets, n_claimed * sizeof(claimed[0]));
             impl_->n_prefetch = 0;
             impl_->n_tickets = 0;
+            bool ok = true;
+            for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
+            if (!ok) return false;
+            for (size_t i = 0; i < n; ++i)
+                impl_->decode(impl_->prefetch_keys[i], impl_->prefetch_raw + i * impl_->rb, out + i * impl_->hd);
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            return true;
         }
-    }
-    if (n_claimed > 0) {
-        bool ok = true;
-        for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
-        if (!ok) return false;
-        for (size_t i = 0; i < n; ++i)
-            impl_->decode(impl_->prefetch_keys[i], impl_->prefetch_raw + i * impl_->rb, out + i * impl_->hd);
-        impl_->bytes_read += (uint64_t) n * impl_->rb;
-        return true;
     }
     wait_prefetches();
     return gather_rows(rows, n_tokens, out, err);

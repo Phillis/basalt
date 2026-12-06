@@ -168,6 +168,11 @@ QfnEngine::~QfnEngine() {
         cudaFree(d_hist);
         d_hist = nullptr;
     }
+    if (solo_win[1].d_hist != nullptr) {   // instance 1's own buffer (two windows in flight stage beside each other)
+        const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
+        cudaFree(solo_win[1].d_hist);
+        solo_win[1].d_hist = nullptr;
+    }
     for (auto& [d, p] : fixed_res_d) {
         if (p == nullptr) continue;
         const basalt::core::OnDevice on(d);

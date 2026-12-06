@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -123,7 +124,21 @@ struct Drive {
     int64_t calls = 0;
     /// The routing trace: written once per layer from the calling thread, so it needs no lock.
     std::FILE* routing = nullptr;
+    /// Two windows in flight: the round's stagger signal, set by this drive's first pool call of the lane round
+    /// (the second window's first layer is dispatched) and cleared by it - one promise per armed round, the serving
+    /// thread waits on it a short time so a lane that never pools cannot hang it.  Null: no round is waiting.
+    std::promise<void>* first_batch = nullptr;
 };
+
+/// The lane's first pool batch (or, from its window's tail, the window's end) releases the serving thread's stagger
+/// wait: one release per armed round, and the adapter call and the window tail are the same thread, so the pointer
+/// alone orders the two.
+inline void drive_release_first_batch(Drive& t) {
+    if (t.first_batch == nullptr) return;
+    std::promise<void>* p = t.first_batch;
+    t.first_batch = nullptr;
+    p->set_value();
+}
 /// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
 /// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.
 struct SplitDrive {

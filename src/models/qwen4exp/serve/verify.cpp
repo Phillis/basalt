@@ -39,12 +39,13 @@ basalt::core::Verifier & QfnEngine::stage_verb(int st) { return st == 0 ? ver_b 
 int QfnEngine::init_verify() {
 
     hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
-    // The penalty-history staging, one set of host staging per solo window; the device buffer is one, staged by
-    // whichever window runs (the two run one after the other on the serving thread), and freed at exit under
-    // instance 0's alias.
+    // The penalty-history staging, one set of host staging per solo window; the device buffer is one per window too:
+    // two windows in flight stage and copy beside each other (the lane round runs them on two threads), so one
+    // buffer under two copies would hand one window the other's rows.
     solo_win[0].hist_stage = std::vector<int32_t>(kHistSlots, -1);
     solo_win[1].hist_stage = std::vector<int32_t>(kHistSlots, -1);
-    if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&solo_win[0].d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
+    if (const basalt::core::OnDevice on_h(hist_dev); cudaMalloc(&solo_win[0].d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess ||
+        cudaMalloc(&solo_win[1].d_hist, kHistSlots * sizeof(int32_t)) != cudaSuccess) {
         basalt::log::error("basalt serve", "the penalty-history allocation failed");
         return 1;
     }
@@ -260,8 +261,6 @@ int QfnEngine::init_verify() {
         drive2.d.hit_done = drive.d.hit_done;
         // (drive2.d.usage stays empty: the adaptive tier reads the first adapter's counts, and a lane round's slot-1
         // window would double a count the tier sizes its copies by)
-        // the penalty histories' device buffer is shared with instance 0 (staged one window at a time)
-        solo_win[1].d_hist = solo_win[0].d_hist;
         // the second window's pool adapter: the multi-drive call over drive2 (ver2 is built without a layer split, so
         // the wrapper is the plain one)
         solo_win[1].pool_fn = &drive_pool_multi;

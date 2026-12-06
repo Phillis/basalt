@@ -1,13 +1,25 @@
-; Unit V2b-1: objects to compile.  The changed translation units: qfn_solo.cpp (the lane gate passed through
-; solo_enter, the drive routed by the pair, warm_solo_graphs warms slot 1's set on ver2, solo_kept's drafter-lane
-; switch), qfn_session.cpp (the session hooks route by the round's lane), verify.cpp (drive2's buffer pointers
-; wired, ver2_up), batch_round.cpp (the lane round), and the qfn_engine.hpp/qfn_session.hpp headers; the rest are
-; unchanged consumers that compile the headers (batch.cpp, qfn_slots.cpp, qfn_commands.cpp, qfn_serve.cpp).
+; Unit V2b-2: objects to compile.  The changed translation units: batch_round.cpp (the lane2=2 round: slot 1's
+; window on a second thread, slot 0's beside it, the degrade to the sequential round), batch.cpp (round_begin arms
+; the round and fashions the stagger's promise), qfn_solo.cpp (the drafter gating on the lane's second window, the
+; stagger wait, the window-tail release), qfn_session.cpp (decode_window's refusal paths, draft_begin's re-assert),
+; verify.cpp (instance 1's own penalty-history buffer), qfn_commands.cpp (frees it at exit), engine_local.cpp (the
+; adapter releases the first-batch signal), ngram.cpp (the PLE gather serialized), pool.cpp (idle_start/idle_stop
+; under the batch gate); the headers qfn_engine.hpp/qfn_session.hpp/engine_local.hpp/pool.hpp and their consumers:
+; qfn_slots.cpp, qfn_serve.cpp, expert_dispatch.cpp, batch_sessions.cpp, lifecycle.cpp, execution.cpp (the window's
+; idle warm calls), batch_execution.cpp.
+CMakeFiles/serve_shared.dir/src/program/serve/batch_round.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/batch.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_solo.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_session.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/verify.cpp.obj
-CMakeFiles/serve_shared.dir/src/program/serve/batch_round.cpp.obj
-CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/batch.cpp.obj
-CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_slots.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_commands.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_slots.cpp.obj
 CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/serve/qfn_serve.cpp.obj
+CMakeFiles/model_qwen4exp.dir/src/models/qwen4exp/load/engine_local.cpp.obj
+CMakeFiles/model_qwen4exp_kernels.dir/src/models/qwen4exp/kernels/ngram.cpp.obj
+CMakeFiles/kernels_cpu.dir/src/kernels/cpu/pool.cpp.obj
+CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/expert_dispatch.cpp.obj
+CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/verify/batch_sessions.cpp.obj
+CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/verify/lifecycle.cpp.obj
+CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/verify/execution.cpp.obj
+CMakeFiles/model_qwen4exp_engine.dir/src/models/qwen4exp/decode/verify/batch_execution.cpp.obj

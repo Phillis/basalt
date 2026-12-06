@@ -175,6 +175,9 @@ public:
     static constexpr std::chrono::seconds kStall{60};
 
 private:
+    /// `idle_stop` under the caller's own gate hold (run_phase and the split's start run inside one): the public
+    /// `idle_stop` takes the gate, and a binary_semaphore does not nest.
+    void idle_stop_locked();
     void worker(int id);
     void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);

@@ -578,7 +578,7 @@ int ExpertPool::set_active_workers(int k) {
     // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
     // park at its end - the gate is the wait for that, so the count changes with everyone parked.
     batch_gate_.acquire();
-    idle_stop();
+    idle_stop_locked();
     wait_parked("before changing the active workers");
     active_.store(k, std::memory_order_release);
     batch_gate_.release();
@@ -587,7 +587,11 @@ int ExpertPool::set_active_workers(int k) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     if (n_ == 1 || fn == nullptr) return;
-    idle_stop();
+    // The warm batch is a batch like any other: its install and its stop take the gate, so two windows driving the
+    // one pool's idle work beside each other cannot interleave an install with the other window's run batch (a
+    // begin_batch under a live batch would reset `done_` under its wait and stall the pool).
+    batch_gate_.acquire();
+    idle_stop_locked();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
@@ -598,7 +602,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx) {
     idle_live_ = true;
 }
 
-void ExpertPool::idle_stop() {
+void ExpertPool::idle_stop_locked() {
     if (!idle_live_) return;
     idle_halt_.store(true, std::memory_order_release);
     // no job of the idle batch can be claimed from here on (a late worker's claim fails), and the claimed ones end
@@ -617,8 +621,16 @@ void ExpertPool::idle_stop() {
     mode_ = 0;
 }
 
+void ExpertPool::idle_stop() {
+    // The idle batch is a batch like any other: its stop takes the gate, so a window's stop cannot cut into another
+    // window's run batch or idle install.
+    batch_gate_.acquire();
+    idle_stop_locked();
+    batch_gate_.release();
+}
+
 void ExpertPool::run_phase(int mode, int n_tasks) {
-    idle_stop();
+    idle_stop_locked();   // (the caller holds the gate: run_split_multi_native_locked, or start's hold)
     mode_ = mode;
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
@@ -670,7 +682,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     }
     pend_t0_ = std::chrono::steady_clock::now();
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
-    idle_stop();
+    idle_stop_locked();   // (the gate is ours)
     if (n_groups_ > 0) {
         // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;

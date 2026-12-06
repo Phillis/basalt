@@ -51,6 +51,24 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
     }
     slots_running_ = running;
+    // --exp lane2=2: this round intends the two-windows-in-flight shape (slot 1's window on the round's second
+    // thread, slot 0's beside it).  It is armed only when the lane's gates held - the peer tier is one object both
+    // windows would drive, so a peer engine never arms - and the arm fashions the stagger's fresh promise (a
+    // promise sets once).  Windows of a round that intended but did not arm refuse, and the round runs them inline.
+    lane2_run_ = running == 2 && basalt::core::exp_flag("lane2", 0) == 2;
+    const bool peer_up = peer.valid() || std::any_of(xpeers.begin(), xpeers.end(),
+        [](const std::unique_ptr<basalt::core::PeerExperts>& p) { return p && p->valid(); });
+    // (pipelined windows keep the sequential round too: their second chain's words are the serving thread's)
+    lane2_par_ = lane2_run_ && lane_round() && !peer_up && !pipe_on;
+    lane2_deg_[0].store(false, std::memory_order_relaxed);
+    lane2_deg_[1].store(false, std::memory_order_relaxed);
+    if (lane2_par_) {
+        lane_stagger_ = std::promise<void>();
+        lane_stagger_f_ = lane_stagger_.get_future();
+        drive2.first_batch = &lane_stagger_;
+    } else {
+        drive2.first_batch = nullptr;
+    }
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     room_take();
     apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done

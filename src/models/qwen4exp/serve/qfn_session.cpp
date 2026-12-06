@@ -96,10 +96,24 @@ const int32_t* QfnSession::batch_draw(const basalt::model::BatchView& v, int i, 
 Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     QfnSession* self = this;
     std::string err;
-    // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one.
-    // Two windows in flight (--exp lane2=1, two slots running): each slot's window is its own solo window, slot 1's on ver2
+    // the round intends the two-windows-in-flight shape: a window refuses (and disarms its slot's lane) when the
+    // round did not arm - the gates moved under it (a prompt read opened, or the peer tier is up) and the round runs
+    // both windows inline instead.  With the lane off (lane2=1 or 0) this never fires.
+    if (e_.lane2_run_now() && !e_.lane2_par_now() && !e_.lane_off(b_)) {
+        e_.lane_disarm(b_);
+        return {Status::NotImplemented, "qwen4exp: the lane round did not arm (a prompt read, the peer tier, or the second verifier's gates)"};
+    }
     const int ln = lane();
+    if (b_ == 0) e_.lane_stagger_wait();   // armed rounds only: slot 0 starts behind slot 1's first pool batch (or window end)
+    // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one.
+    // Two windows in flight (--exp lane2, two slots running): each slot's window is its own solo window, slot 1's on ver2
     solo_win_ = e_.solo() || e_.solo_enter(e_.solo_win[(size_t) ln], ln == 0 ? e_.ver : e_.ver2, b_, r.pos, e_.lane_round());
+    if (!solo_win_ && ln != 0 && e_.lane2_run_now()) {
+        // the second window's graphs found no room: no batch-window fall-through here - this window may be the
+        // round's second thread, and the fallback would run on the first verifier beside the serving thread's window
+        e_.lane_disarm(b_);
+        return {Status::NotImplemented, "qwen4exp: the second verifier's window could not start"};
+    }
     if (solo_win_) return e_.solo_window(e_.solo_win[(size_t) ln], ln == 0 ? e_.ver : e_.ver2, b_, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
@@ -174,7 +188,17 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
 
 Result QfnSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     const int ln = lane();
-    if (solo_now()) return e_.solo_draft(e_.solo_win[(size_t) ln], ln == 0 ? e_.ver : e_.ver2, anchor, pos, n);
+    if (solo_now()) {
+        std::string err;
+        // two windows in flight: the lane's enter left the drafter on slot 1 when this draft's slot entered beside
+        // it - this draft runs on its slot's own store (without the lane the enter already set it, and the call is
+        // the same re-assert the enter makes)
+        if (ln == 0 && e_.lane2_par_now()) {
+            if (e_.mtp_on) e_.mtp.set_ple_session(e_.solo_win[0].bound);
+            if (e_.batch_spec && !e_.mtp.use_store(b_, err)) return {Status::Error, err};
+        }
+        return e_.solo_draft(e_.solo_win[(size_t) ln], ln == 0 ? e_.ver : e_.ver2, anchor, pos, n);
+    }
     basalt::model::ModelSession* self = this;
     return draft_batch(&self, &anchor, &pos, &n, 1);
 }

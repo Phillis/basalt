@@ -23,8 +23,11 @@ bool QfnEngine::solo_enter(SoloWin& sw, basalt::core::Verifier& v, int b, int64_
     // rounds need it (slot 1's windows re-admit while slot 0 keeps drafting); otherwise the paths keep their shape.
     if (sw.bound != nullptr && sw.b == b) {
         if (lane2_ok()) {
-            if (mtp_on) mtp.set_ple_session(sw.bound);
-            if (mtp_on && batch_spec && !mtp.use_store(b, e)) return false;
+            // the parallel lane's second window drafts nothing, and both enters run beside each other: the drafter
+            // stays where the serving thread's enter put it (this window's re-assert would race it)
+            const bool lane1_par = &v == &ver2 && lane2_par_;
+            if (mtp_on && !lane1_par) mtp.set_ple_session(sw.bound);
+            if (mtp_on && batch_spec && !lane1_par && !mtp.use_store(b, e)) return false;
         }
         return true;
     }
@@ -92,8 +95,12 @@ void QfnEngine::solo_leave(SoloWin& sw, basalt::core::Verifier& v, std::string& 
 Result QfnEngine::solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, const basalt::model::DecodeRequest& r) {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
+    // the parallel lane's second window runs on the round's second thread: the engine's batch-commit flag is the
+    // first verifier's path's (reading it here beside the serving thread would race it), and the drafter's rope
+    // offset is one word both windows' enters would write - the second window drafts nothing, so it touches neither
+    const bool lane1_par = &v == &ver2 && lane2_par_;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
-    if (r.pos == 0 && (!commit_settle(e) || !v.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    if (r.pos == 0 && ((!lane1_par && !commit_settle(e)) || !v.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && sw.bound != nullptr && sw.bound != &ss) make_view(*sw.bound, b);   // (zeroed: the view's PLE window too)
     if (bslot_ss.empty()) {   // a start without slots has no round to run these
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
@@ -133,7 +140,7 @@ Result QfnEngine::solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, con
         const int32_t ro = vis_rope_offset(b);
         v.set_solo_rope_offset(ro);
         if (pipe_on) ver_b.set_solo_rope_offset(ro);
-        if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
+        if (mtp_on && !lane1_par) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     // the window's pool adapter's counters and failure flag: drive2's for the second verifier (its plan sink and
     // buffers were wired at the start), drive's otherwise
@@ -141,7 +148,10 @@ Result QfnEngine::solo_window(SoloWin& sw, basalt::core::Verifier& v, int b, con
     dr.d.layers = 0;
     dr.d.experts = 0;
     dr.d.failed = false;
-    if (!v.run(r.n_tokens, r.tokens, r.pos, sw.pool_fn, sw.pool_user, sw.out, e) || dr.d.failed) {
+    const bool ran = v.run(r.n_tokens, r.tokens, r.pos, sw.pool_fn, sw.pool_user, sw.out, e);
+    const bool failed_run = !ran || dr.d.failed;
+    if (&v == &ver2) engine_local::drive_release_first_batch(drive2);   // the stagger's last word: the lane's window is done
+    if (failed_run) {
         if (dr.d.failed && dr.d.fail) e = dr.d.fail;
         return {Status::Error, e};
     }
@@ -278,6 +288,14 @@ Result QfnEngine::solo_bias(basalt::core::Verifier& v, const float* bias) {
     }
     if (!v.set_logit_bias(b, e)) return {Status::Error, e};
     return {};
+}
+
+// Slot 0's window of an armed lane round starts once slot 1's window has dispatched its first pool batch (its
+// window's end at the latest): the promise the round armed, with a short timeout so a lane that never signals -
+// no pool call and a hung window - cannot hold the serving thread longer than the timeout.
+void QfnEngine::lane_stagger_wait() {
+    if (!lane2_par_ || !lane_stagger_f_.valid()) return;
+    (void) lane_stagger_f_.wait_for(std::chrono::microseconds(2000));
 }
 
 }  // namespace basalt::models::qwen4exp::serve

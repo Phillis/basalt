@@ -12,8 +12,10 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <iterator>
+#include <thread>
 
 namespace basalt::program::serve {
 
@@ -52,6 +54,7 @@ struct SlotWin {
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
+    double kept_ms = 0;   // the kept beside the window (the parallel round's thread records its own)
     bool have_parts = false;
     basalt::core::WindowParts parts{};
 };
@@ -997,12 +1000,13 @@ bool Runtime::batch_round() {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
     }
-    // --exp lane2=1 with exactly two active slots: the round runs each slot's window as its own solo window (the
-    // model's second verifier takes slot 1's), slot 1 first, then slot 0, one after the other on this thread; no
-    // shared window.  A model without a second window keeps its own per-slot path (each window runs as it would
-    // alone; a slot's tokens are its draws either way).  The second verifier's window drafts nothing (the drafter
-    // has one lane, the first verifier's), so it verifies the anchor row alone.
-    if (n_act == 2 && basalt::core::exp_flag("lane2", 0) == 1) {
+    // --exp lane2 with exactly two active slots: the round runs each slot's window as its own solo window (the
+    // model's second verifier takes slot 1's); no shared window.  A model without a second window keeps its own
+    // per-slot path (each window runs as it would alone; a slot's tokens are its draws either way).  The second
+    // verifier's window drafts nothing (the drafter has one lane, the first verifier's), so it verifies the anchor
+    // row alone.  lane2=1 runs them one after the other on this thread; lane2=2 (below) runs them in flight.
+    const int lane2 = (int) basalt::core::exp_flag("lane2", 0);
+    if (n_act == 2 && lane2 == 1) {
         int rows_run = 0;
         for (int k = 1; k >= 0; --k) {
             const int b = act[k];
@@ -1045,6 +1049,170 @@ bool Runtime::batch_round() {
             }
             stats_lookups_end();
         }
+        last_round_rows = rows_run;
+        return true;
+    }
+    // --exp lane2=2: the same round with the two windows IN FLIGHT - slot 1's window on the second verifier runs on
+    // its own thread, slot 0's window runs here beside it (the model's decode_window holds this thread back until
+    // the lane's first pool batch is out), and the thread joins before slot 1's picks are read.  Both windows are
+    // begun on this thread before the thread exists: a begin reads the drafter's rule state, and the thread's kept
+    // writes it (the rule the rule state carries).  A window that refuses (the gates disarmed under the round, or
+    // the second verifier's graphs found no room) leaves the round the sequential round: nothing of it ran.
+    if (n_act == 2 && lane2 == 2) {
+        int rows_run = 0;
+        SlotWin w1, w0;
+        w1.round0 = w0.round0 = Clock::now();
+        slot_window_begin(act[1], w1, 1);
+        slot_window_begin(act[0], w0, 1 << 20);
+        stats_lookups_begin();
+        // one slot's window and its bookkeeping, as the sequential round above runs them - the degraded round's
+        // windows (silent false when the ERR line is already out, the message in `e` when one belongs to it)
+        auto lane_run_slot1 = [&](int b, SlotWin& w, std::string& e) {
+            basalt::core::WindowParts wp0{}, wp1{};
+            w.have_parts = slot_session(b).window_parts(wp0);
+            double win_ms = 0;
+            w.tw0 = Clock::now();
+            {
+                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                {
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) { e = r.message; return false; }
+                }
+                w.tw1 = Clock::now();
+                if (w.have_parts) slot_session(b).window_parts(wp1);
+            }
+            if (!w.reading) decode_busy_s += win_ms / 1000;
+            gap_work_ms += win_ms;
+            w.win_ms = win_ms;
+            if (w.have_parts) {
+                w.parts = parts_diff(wp1, wp0);
+                gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));
+            }
+            rows_run += w.T;
+            if (!slot_window_accept(b, w)) return false;
+            w.want = 0;   // nothing drafts for the second verifier's window
+            basalt::model::ModelSession* s = &slot_session(b);
+            const Clock::time_point kept0 = Clock::now();
+            if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) { e = r.message; return false; }
+            gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
+            return slot_window_end(b, w);
+        };
+        auto lane_run_slot0 = [&](int b, SlotWin& w, std::string& e) {
+            basalt::core::WindowParts wp0{}, wp1{};
+            w.have_parts = slot_session(b).window_parts(wp0);
+            double win_ms = 0;
+            w.tw0 = Clock::now();
+            {
+                const basalt::core::window_clock::Owner owner;
+                {
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) { e = r.message; return false; }
+                }
+                w.tw1 = Clock::now();
+                if (w.have_parts) slot_session(b).window_parts(wp1);
+            }
+            if (!w.reading) decode_busy_s += win_ms / 1000;
+            gap_work_ms += win_ms;
+            w.win_ms = win_ms;
+            if (w.have_parts) {
+                w.parts = parts_diff(wp1, wp0);
+                gap_offload_ms += std::min(win_ms, std::max(0.0, w.parts.cpu_offload_ms));
+            }
+            rows_run += w.T;
+            return slot_window_finish(b, w);
+        };
+        std::atomic<int> t_stat{0};   // the thread's window: 0 running, 1 drawn and kept, 2 failed, 3 refused
+        std::string t_err;
+        std::thread lane([&] {
+            basalt::core::trace::bind_lane(1);   // this thread's spans are the flight recorder's lane 1
+            double win1_ms = 0;
+            w1.tw0 = Clock::now();
+            const basalt::model::Result r = [&] {
+                const basalt::core::window_clock::Owner owner;   // this thread owns its window: its timers fill its own totals
+                const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win1_ms);
+                return slot_session(act[1]).decode_window(w1.d);
+            }();
+            w1.tw1 = Clock::now();
+            w1.win_ms = win1_ms;
+            if (!r.ok()) {
+                t_err = r.message;
+                t_stat.store(r.status == basalt::model::Status::NotImplemented ? 3 : 2, std::memory_order_relaxed);
+                return;
+            }
+            if (!slot_window_accept(act[1], w1)) {
+                t_err = "slot 1's picks were refused (the ERR line names the reason)";
+                t_stat.store(2, std::memory_order_relaxed);
+                return;
+            }
+            w1.want = 0;   // nothing drafts for the second verifier's window
+            basalt::model::ModelSession* s = &slot_session(act[1]);
+            const Clock::time_point kept0 = Clock::now();
+            if (const basalt::model::Result kr = s->decode_kept(&s, &w1.kept, 1); !kr.ok()) {
+                t_err = kr.message;
+                t_stat.store(2, std::memory_order_relaxed);
+                return;
+            }
+            w1.kept_ms = std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
+            t_stat.store(1, std::memory_order_relaxed);
+        });
+        basalt::model::Result r0{};
+        double win0_ms = 0;
+        w0.tw0 = Clock::now();
+        try {
+            basalt::core::WindowParts wp0{}, wp1{};
+            w0.have_parts = slot_session(act[0]).window_parts(wp0);
+            {
+                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                {
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win0_ms);
+                    r0 = slot_session(act[0]).decode_window(w0.d);   // waits for the lane's first pool batch inside
+                }
+                w0.tw1 = Clock::now();
+                if (w0.have_parts) slot_session(act[0]).window_parts(wp1);   // while the window is still owned
+            }
+            if (r0.ok()) {   // a refused window (the round's degrade below reruns it) ran nothing: no time is its own
+                if (!w0.reading) decode_busy_s += win0_ms / 1000;
+                gap_work_ms += win0_ms;   // once per decode_window call
+                w0.win_ms = win0_ms;
+                if (w0.have_parts) {
+                    w0.parts = parts_diff(wp1, wp0);
+                    gap_offload_ms += std::min(win0_ms, std::max(0.0, w0.parts.cpu_offload_ms));
+                }
+                rows_run += w0.T;
+            }
+        } catch (...) {
+            lane.join();   // no detached thread, on any path
+            throw;
+        }
+        lane.join();
+        const int stat = t_stat.load(std::memory_order_relaxed);
+        if (stat == 2) return failed(t_err);
+        if (!r0.ok() && r0.status != basalt::model::Status::NotImplemented) return failed(r0.message);
+        if (stat == 3) {
+            // the lane refused: the sequential round, in the order that keeps the shared solo pair right.  Slot 0's
+            // window ran beside the refused thread when the gates held (r0 ok): its finish drafts while the pair is
+            // still its slot's, then slot 1's window runs here.  When slot 0's window refused too (the gates moved
+            // under the round), slot 1 goes first, as the sequential round above does.
+            std::string lerr;
+            const bool ok = !r0.ok() ? lane_run_slot1(act[1], w1, lerr) && lane_run_slot0(act[0], w0, lerr)
+                                     : slot_window_finish(act[0], w0) && lane_run_slot1(act[1], w1, lerr);
+            if (!ok) {
+                if (!lerr.empty()) return failed(lerr);
+                return false;
+            }
+            stats_lookups_end();
+            last_round_rows = rows_run;
+            return true;
+        }
+        // the windows ran in flight: slot 1's parts stay unread (window_parts reads the first verifier's counters,
+        // and reading them would count this window's work into slot 1's line), so its gap line judges the window's
+        // own time; the thread's window and kept came back through w1 with the join.
+        if (!w1.reading) decode_busy_s += w1.win_ms / 1000;
+        gap_work_ms += w1.win_ms + w1.kept_ms;
+        rows_run += w1.T;
+        if (!slot_window_end(act[1], w1)) return false;
+        if (!slot_window_finish(act[0], w0)) return false;
+        stats_lookups_end();
         last_round_rows = rows_run;
         return true;
     }

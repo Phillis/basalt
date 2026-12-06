@@ -36,6 +36,7 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                       int64_t layer) {
     Drive* t = (Drive*) user;
+    if (t->first_batch != nullptr) drive_release_first_batch(*t);   // the lane's first batch is dispatched: the serving thread's window may start
     t->d.layers = layer;
     const Clock::time_point a = Clock::now();
     basalt::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);

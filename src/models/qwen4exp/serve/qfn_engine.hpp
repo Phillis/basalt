@@ -150,7 +150,7 @@ class QfnSession;
 class QfnEngine;
 
 /// The engine state of one solo window, one instance per verifier: `solo_win[0]` runs over `ver`, `solo_win[1]` over
-/// `ver2` (instance 1 runs only the lane rounds: --exp lane2=1 with two slots, slot 1's window).  A window's bound
+/// `ver2` (instance 1 runs only the lane rounds: --exp lane2 with two slots, slot 1's window).  A window's bound
 /// session, its rows and drafts, and the penalty history and pool adapter it hands its verifier are written between
 /// the window's stages and read by its own commit and drafts, so two windows in flight must not share them (two
 /// windows in flight, stage 2).
@@ -263,7 +263,7 @@ private:
     // Two windows in flight, stage 1: a second verifier beside `ver`, built at the start for a multi-slot engine on
     // one card (o.batch > 1).  It holds everything `ver` has of its own - the device arena, the mapped staging and
     // doorbell words, the device-planned tail, the commit path and stream, the solo graphs.  Stage 2 runs the lane
-    // rounds' slot-1 window on it (--exp lane2=1): a solo window with its own commit and pool adapter, no drafter
+    // rounds' slot-1 window on it (--exp lane2): a solo window with its own commit and pool adapter, no drafter
     // (the drafter has one lane, `ver`'s).
     basalt::core::Verifier ver2{};
     bool ver2_up = false;          ///< the second verifier was built (a one-card multi-slot engine)
@@ -519,11 +519,11 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
-    /// Two windows in flight (--exp lane2=1): the engine can run each active slot's window as its own solo window,
-    /// slot 1's on `ver2` - the second verifier built, exactly two slots, batch windows (a K/V without batch kernels
-    /// takes its turns already)
+    /// Two windows in flight (--exp lane2=1 or 2): the engine can run each active slot's window as its own solo
+    /// window, slot 1's on `ver2` - the second verifier built, exactly two slots, batch windows (a K/V without
+    /// batch kernels takes its turns already)
     bool lane2_ok() const {
-        static const bool on = basalt::core::exp_flag("lane2", 0) == 1;
+        static const bool on = basalt::core::exp_flag("lane2", 0) >= 1;
         return on && ver2_up && !turns && !bslot_ss.empty() && bslot_ss[0].size() == 2;
     }
     /// The round in flight runs two windows: lane2_ok, exactly two slots running, none mid-read (a read's own windows
@@ -534,10 +534,9 @@ private:
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     /// Two windows in flight, stage 2: the solo window's engine state, one instance per verifier (0 over `ver`, 1 over
     /// `ver2`), and the solo-path functions take the pair they belong to.  Instance 1 runs only the lane rounds
-    /// (--exp lane2=1, two slots); its device history buffer is instance 0's (the two windows run one after the other
-    /// on the serving thread, so one buffer serves both stagings).  The three references after `solo_win` are instance
-    /// 0's cells under the names the callers outside the solo path read (zero_slot, the exit free): the same storage,
-    /// no second copy.
+    /// (--exp lane2, two slots); its penalty-history buffer is its own (the two windows stage and copy beside each
+    /// other).  The three references after `solo_win` are instance 0's cells under the names the callers outside the
+    /// solo path read (zero_slot, the exit free): the same storage, no second copy.
     SoloWin solo_win[2]{};
     basalt::core::SessionState*& solo_bound_ = solo_win[0].bound;
     int& solo_b_ = solo_win[0].b;
@@ -613,6 +612,24 @@ private:
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
     int slots_running_ = 1;            ///< the slots of the last round
+    // ---- two windows in flight (--exp lane2=2): the round's slot-1 window runs on a second thread, slot 0's beside
+    // it on the serving thread, started once the lane's first pool batch is out (the stagger below)
+    bool lane2_run_ = false;    ///< the round in flight intends that shape (lane2=2, two slots): its windows refuse when it did not arm
+    bool lane2_par_ = false;    ///< the round armed: the lane's gates held at round_begin (the peer tier drives one window's state, so its engines never arm)
+    std::atomic<bool> lane2_deg_[2] = {{false}, {false}};   ///< the round degraded: this slot's windows run inline at lane 0
+    /// The stagger: armed fresh per round (a promise sets once), set by drive2's first pool call of the lane's window
+    /// or at that window's end, waited on by slot 0's window a short time so a stalled lane cannot hang the round.
+    std::promise<void> lane_stagger_{};
+    std::future<void> lane_stagger_f_{};
+    bool lane2_run_now() const { return lane2_run_; }
+    bool lane2_par_now() const { return lane2_par_; }
+    /// This slot's windows of the round in flight run inline at lane 0 (its lane refused: a read opened, or the
+    /// second window could not start)
+    bool lane_off(int b) const { return lane2_deg_[(size_t) b].load(std::memory_order_relaxed); }
+    void lane_disarm(int b) { lane2_deg_[(size_t) b].store(true, std::memory_order_relaxed); }
+    /// Slot 0's window starts behind slot 1's first pool batch (or its window's end) with a short timeout: armed
+    /// rounds only, and a lane that never signals cannot hang it.
+    void lane_stagger_wait();
 
     int init_prompt();
     int init_verify();
